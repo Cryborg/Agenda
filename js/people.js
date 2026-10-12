@@ -52,14 +52,25 @@ export class People {
     return this.find(name)?.color || PALETTE[hash(name) % PALETTE.length];
   }
 
-  // Liste complète : registre + noms rencontrés dans les événements chargés
-  all(events = []) {
-    const names = new Map(this.list.map((p) => [p.name.toLocaleLowerCase('fr'), p.name]));
+  // Inscrit au registre les noms rencontrés dans des événements, pour qu'ils
+  // restent dans la liste quand la période affichée ne les contient plus.
+  // Renvoie true si quelqu'un a été ajouté.
+  remember(events = []) {
+    let changed = false;
     for (const ev of events) for (const n of ev.people || []) {
-      const k = n.toLocaleLowerCase('fr');
-      if (!names.has(k)) names.set(k, n);
+      if (!n.trim() || this.find(n)) continue;
+      // On fige la couleur qu'il avait déjà (dérivée du nom)
+      this.list.push({ name: n.trim(), color: this.color(n) });
+      changed = true;
     }
-    return [...names.values()].sort((a, b) => a.localeCompare(b, 'fr'));
+    if (changed) this.save();
+    return changed;
+  }
+
+  // Liste complète : registre, enrichi des noms des événements fournis
+  all(events = []) {
+    this.remember(events);
+    return this.list.map((p) => p.name).sort((a, b) => a.localeCompare(b, 'fr'));
   }
 }
 

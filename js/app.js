@@ -194,6 +194,7 @@ function loadOffline() {
     to: new Date(o.to || 0),
     at: o.at || 0,
   };
+  people.remember(offline.events);
   setCalendars(o.calendars || []);
 }
 
@@ -223,6 +224,8 @@ async function prefetchOffline({ force = false } = {}) {
     const outside = (offline?.events || []).filter((e) => !(e.start < to && e.end > from));
     offline = { events: outside.concat(events), from, to, at: Date.now() };
     persistOffline();
+    // La fenêtre couvre plusieurs mois : on y découvre les personnes absentes de la vue
+    if (people.remember(events)) render();
   } catch (e) {
     console.warn('Copie hors ligne non mise à jour', e);
   } finally {
