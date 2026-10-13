@@ -1,6 +1,6 @@
 import {
   addDays, addMonths, startOfDay, startOfWeek, startOfMonth, sameDay, dayRange, dayDiff,
-  toDateInput, toTimeInput, parseDate, combine, fmtTime, fmtDow, fmtMonthYear, fmtDayMonth,
+  pad, toDateInput, toTimeInput, parseDate, parseTime, combine, fmtTime, fmtDow, fmtMonthYear, fmtDayMonth,
   fmtFull, fmtShort, capitalize, tzLabel, HOUR_MS, DAY_MS,
 } from './dates.js';
 import { isSpanning, isMonthSpanning, bandLayout, splitByDay, packColumns, railLayout } from './layout.js';
@@ -21,6 +21,10 @@ const LANE_M = 22; // hauteur d'une ligne du bandeau (vue mois)
 const RAIL_W = 6;
 const MIN_EVENT_MIN = 22; // hauteur minimale d'un événement, en minutes
 const SYNC_EVERY_MS = 5 * 60_000;
+// Heures en champ texte : le <input type="time"> natif est inutilisable sur
+// certains téléphones (ni clavier ni sélecteur)
+const TIME_ATTRS = 'class="time" inputmode="numeric" autocomplete="off" placeholder="hh:mm" maxlength="5"';
+const TIME_STEP_MIN = 5; // flèches haut/bas
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) =>
@@ -904,9 +908,9 @@ function openEditor(opts = {}) {
       <label class="toggle"><input type="checkbox" name="allDay" ${init.allDay ? 'checked' : ''}><span></span>Toute la journée</label>
       <div class="when-grid">
         <span class="lbl">Début</span><input type="date" name="startDate" value="${toDateInput(init.start)}" required>
-        <input type="time" name="startTime" value="${toTimeInput(init.start)}" step="300" class="time">
+        <input name="startTime" value="${toTimeInput(init.start)}" ${TIME_ATTRS} aria-label="Heure de début">
         <span class="lbl">Fin</span><input type="date" name="endDate" value="${toDateInput(endShown)}" required>
-        <input type="time" name="endTime" value="${toTimeInput(init.end)}" step="300" class="time">
+        <input name="endTime" value="${toTimeInput(init.end)}" ${TIME_ATTRS} aria-label="Heure de fin">
       </div>
       <div class="muted small" id="ed-duration"></div>
       <select name="preset" class="recur">${presetOptions}<option value="custom" hidden>Récurrence personnalisée (inchangée)</option></select>
@@ -1020,10 +1024,14 @@ function openEditor(opts = {}) {
   });
   renderImages();
 
+  const at = (date, time) => {
+    const hm = parseTime(el(time).value);
+    return hm ? combine(el(date).value, hm) : new Date(NaN);
+  };
   const readTimes = () => {
     const allDay = el('allDay').checked;
-    const s = allDay ? parseDate(el('startDate').value) : combine(el('startDate').value, el('startTime').value);
-    const e = allDay ? addDays(parseDate(el('endDate').value), 1) : combine(el('endDate').value, el('endTime').value);
+    const s = allDay ? parseDate(el('startDate').value) : at('startDate', 'startTime');
+    const e = allDay ? addDays(parseDate(el('endDate').value), 1) : at('endDate', 'endTime');
     return { allDay, start: s, end: e };
   };
 
@@ -1043,6 +1051,9 @@ function openEditor(opts = {}) {
         txt = 'La fin est avant le début.';
         bad = true;
       }
+    } else if (!t.allDay && !(parseTime(el('startTime').value) && parseTime(el('endTime').value))) {
+      txt = 'Heure invalide, par exemple 9:30 ou 930.';
+      bad = true;
     }
     const dur = $('#ed-duration');
     dur.textContent = txt;
@@ -1051,6 +1062,27 @@ function openEditor(opts = {}) {
 
   // Début et fin sont indépendants : changer le début ne déplace jamais la fin
   for (const n of ['startDate', 'startTime', 'endDate', 'endTime']) el(n).addEventListener('change', syncUi);
+  for (const n of ['startTime', 'endTime']) {
+    const input = el(n);
+    input.addEventListener('focus', () => input.select());
+    input.addEventListener('change', () => {
+      const hm = parseTime(input.value);
+      if (hm) input.value = hm;
+    });
+    input.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+      const hm = parseTime(input.value);
+      if (!hm) return;
+      e.preventDefault();
+      const [h, mi] = hm.split(':').map(Number);
+      const s = TIME_STEP_MIN;
+      const m = h * 60 + mi;
+      const next = e.key === 'ArrowUp' ? Math.floor(m / s) * s + s : Math.ceil(m / s) * s - s;
+      const total = (next + 1440) % 1440;
+      input.value = `${pad(Math.floor(total / 60))}:${pad(total % 60)}`;
+      syncUi();
+    });
+  }
   el('allDay').addEventListener('change', () => {
     if (!el('allDay').checked && el('startTime').value === '00:00' && el('endTime').value === '00:00') {
       el('startTime').value = '09:00';

@@ -460,7 +460,7 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
 .confirm h2 { margin: 0 0 8px; font-size: 18px; font-weight: 500; }
 .confirm p { margin: 0; color: var(--text-2); }
 
-.editor input:not([type]), .editor input[type='date'], .editor input[type='time'],
+.editor input:not([type]), .editor input[type='date'],
 .editor select, .editor textarea, .settings input, .settings select {
   height: 38px; padding: 0 10px; border-radius: 6px;
   border: 1px solid var(--line-strong); background: var(--surface);
@@ -471,7 +471,8 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
   outline: none; border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent);
 }
 .editor select:disabled { opacity: .5; }
-input[type='date']::-webkit-calendar-picker-indicator, input[type='time']::-webkit-calendar-picker-indicator { filter: invert(.8); cursor: pointer; }
+input[type='date']::-webkit-calendar-picker-indicator { filter: invert(.8); cursor: pointer; }
+.editor input.time { font-variant-numeric: tabular-nums; }
 
 .title-input {
   width: 100%; height: 48px !important; font-size: 20px; margin: 4px 0 12px;

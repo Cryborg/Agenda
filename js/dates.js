@@ -47,6 +47,15 @@ export const pad = (n) => String(n).padStart(2, '0');
 export const toDateInput = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 export const toTimeInput = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 
+// Heure tapée à la main (« 9 », « 930 », « 9h30 », « 09:30 ») → "09:30", null si invalide
+export function parseTime(str) {
+  const m = String(str).trim().match(/^(\d{1,2})(?:\s*[:hH.]\s*(\d{0,2})|(\d{2}))?$/);
+  if (!m) return null;
+  const h = +m[1];
+  const mi = +(m[2] || m[3] || 0);
+  return h < 24 && mi < 60 ? `${pad(h)}:${pad(mi)}` : null;
+}
+
 export function parseDate(str) {
   const [y, m, d] = str.split('-').map(Number);
   return new Date(y, m - 1, d);
