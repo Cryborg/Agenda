@@ -7,7 +7,7 @@ import { isSpanning, isMonthSpanning, bandLayout, splitByDay, packColumns, railL
 import { PRESETS, presetOf, presetToRRule, describe } from './recur.js';
 import { EVENT_COLORS, eventColor, textOn } from './colors.js';
 import { LocalStore } from './store-local.js';
-import { GoogleAuth, GoogleStore, AuthError, loadGis } from './store-google.js';
+import { GoogleAuth, GoogleStore, AuthError, loadGis, redirectUri } from './store-google.js';
 import { People, initials } from './people.js';
 import { icon } from './icons.js';
 import { isImage, imageUrl, putBlob, prepareImage } from './images.js';
@@ -48,7 +48,7 @@ const LS = {
   },
 };
 
-const settings = Object.assign({ clientId: '', mode: 'local', scrollHour: 7, showRails: true, everConnected: false }, LS.get('agenda.settings', {}));
+const settings = Object.assign({ clientId: '', clientSecret: '', mode: 'local', scrollHour: 7, showRails: true, everConnected: false }, LS.get('agenda.settings', {}));
 const saveSettings = () => LS.set('agenda.settings', settings);
 
 const isNarrow = () => window.innerWidth < 760;
@@ -216,7 +216,7 @@ function mergeOffline(start, end, calIds, events) {
 
 let prefetching = false;
 async function prefetchOffline({ force = false } = {}) {
-  if (state.store?.kind !== 'google' || !state.auth?.valid || prefetching) return;
+  if (state.store?.kind !== 'google' || !state.auth?.connected || prefetching) return;
   if (!force && offline && Date.now() - offline.at < OFFLINE_EVERY_MS) return;
   prefetching = true;
   try {
@@ -255,7 +255,7 @@ async function refresh({ force = false } = {}) {
   const days = viewDays();
   const start = days[0];
   const end = addDays(days[days.length - 1], 1);
-  if (state.store.kind === 'google' && !state.auth?.valid) {
+  if (state.store.kind === 'google' && !state.auth?.connected) {
     state.authExpired = true;
     if (offline) state.events = offlineEvents(start, end);
     render();
@@ -321,11 +321,14 @@ function setLoading(on) {
 // ---------------------------------------------------------------------------
 // Sources : local ou Google
 
+// Connexion à refaire quand l'ID ou le secret client change
+const authOutdated = () => !state.auth || state.auth.clientId !== settings.clientId || state.auth.secret !== settings.clientSecret;
+
 async function setupStore() {
   state.cache.clear();
   state.authExpired = false;
-  if (settings.clientId && (!state.auth || state.auth.clientId !== settings.clientId)) {
-    state.auth = new GoogleAuth(settings.clientId);
+  if (settings.clientId && authOutdated()) {
+    state.auth = new GoogleAuth(settings.clientId, settings.clientSecret);
     state.auth.init().catch((e) => console.warn(e));
   }
   if (settings.mode === 'google' && state.auth) {
@@ -336,7 +339,7 @@ async function setupStore() {
       state.events = offlineEvents(days[0], addDays(days[days.length - 1], 1));
     }
     render();
-    if (!state.auth.valid) {
+    if (!state.auth.connected) {
       state.authExpired = true;
       render();
       return;
@@ -361,7 +364,7 @@ async function connectGoogle({ reconnect = false } = {}) {
     toast("Renseigne d'abord l'ID client Google (voir le README).");
     return;
   }
-  if (!state.auth || state.auth.clientId !== settings.clientId) state.auth = new GoogleAuth(settings.clientId);
+  if (authOutdated()) state.auth = new GoogleAuth(settings.clientId, settings.clientSecret);
   const auth = state.auth;
   try {
     if (!auth.client) await auth.init();
@@ -421,7 +424,8 @@ function renderBanner() {
       <button class="btn btn-primary" data-action="retry">Réessayer</button>`;
   } else if (state.store?.kind === 'google' && state.authExpired) {
     el.hidden = false;
-    el.innerHTML = `<span>La connexion à Google a expiré (elle dure une heure). Les événements affichés peuvent ne pas être à jour.</span>
+    const why = settings.clientSecret ? '' : ' (elle dure une heure sans secret client, voir les paramètres)';
+    el.innerHTML = `<span>La connexion à Google a expiré${why}. Les événements affichés peuvent ne pas être à jour.</span>
       <button class="btn btn-primary" data-action="reconnect">Se reconnecter</button>`;
   } else {
     el.hidden = true;
@@ -985,7 +989,7 @@ function openEditor(opts = {}) {
   const pickImages = (pick = true) => {
     imgNote('');
     const auth = state.auth;
-    if (state.store.kind === 'google' && !(auth?.valid && auth.drive)) {
+    if (state.store.kind === 'google' && !(auth?.connected && auth.drive)) {
       // Jeton sans accès à Drive (ou expiré) : on le redemande, depuis ce clic
       imgNote('Autorise l\'accès à Google Drive dans la fenêtre Google : les images y sont rangées, dans un dossier « Agenda ».');
       auth
@@ -1307,6 +1311,7 @@ function ask({ title, message, buttons }) {
 function openSettings() {
   const dlg = $('#settings');
   const origin = location.origin;
+  const redirect = redirectUri();
   const hourOpts = Array.from({ length: 13 }, (_, h) => `<option value="${h}" ${h === settings.scrollHour ? 'selected' : ''}>${String(h).padStart(2, '0')}:00</option>`).join('');
   dlg.innerHTML = `<form method="dialog" class="settings" id="settings-form">
     <div class="dlg-head"><h2>Paramètres</h2><button type="button" class="icon-btn" data-set="close" aria-label="Fermer">${icon('x', 20)}</button></div>
@@ -1315,6 +1320,11 @@ function openSettings() {
       <input name="clientId" value="${esc(settings.clientId)}" placeholder="123456789-xxxx.apps.googleusercontent.com" autocomplete="off" spellcheck="false"></label>
     <p class="muted small">À créer une seule fois dans la console Google Cloud (étapes dans le README). Origine à autoriser pour cette page :
       <code class="copy" data-copy="${esc(origin)}" title="Copier">${esc(origin)}</code></p>
+    <label class="field"><span>Secret client OAuth (facultatif)</span>
+      <input name="clientSecret" type="password" value="${esc(settings.clientSecret)}" placeholder="GOCSPX-…" autocomplete="off" spellcheck="false"></label>
+    <p class="muted small">Sans lui, la connexion Google dure une heure. Avec, elle reste active jusqu'à ce que tu te déconnectes. Il est gardé sur cet appareil uniquement.
+      URI de redirection à autoriser :
+      <code class="copy" data-copy="${esc(redirect)}" title="Copier">${esc(redirect)}</code></p>
     <h3>Affichage</h3>
     <label class="field inline"><span>Heure visible à l'ouverture</span><select name="scrollHour">${hourOpts}</select></label>
     <label class="toggle"><input type="checkbox" name="showRails" ${settings.showRails ? 'checked' : ''}><span></span>Rappeler les événements longs par un trait dans la grille horaire</label>
@@ -1329,7 +1339,7 @@ function openSettings() {
     const t = e.target.closest('[data-set],[data-copy]');
     if (!t) return;
     if (t.dataset.copy) {
-      navigator.clipboard?.writeText(t.dataset.copy).then(() => toast('Origine copiée'));
+      navigator.clipboard?.writeText(t.dataset.copy).then(() => toast('Copié'));
     } else if (t.dataset.set === 'close') dlg.close();
     else if (t.dataset.set === 'reset') {
       const ok = await ask({
@@ -1351,8 +1361,11 @@ function openSettings() {
   f.onsubmit = (e) => {
     e.preventDefault();
     const clientId = f.elements.clientId.value.trim();
+    const clientSecret = f.elements.clientSecret.value.trim();
     const changedId = clientId !== settings.clientId;
+    const changedSecret = clientSecret !== settings.clientSecret;
     settings.clientId = clientId;
+    settings.clientSecret = clientSecret;
     settings.scrollHour = +f.elements.scrollHour.value;
     settings.showRails = f.elements.showRails.checked;
     if (changedId) {
@@ -1360,11 +1373,15 @@ function openSettings() {
       state.auth?.clear();
       state.auth = null;
       if (settings.mode === 'google') settings.mode = 'local';
+    } else if (changedSecret && clientSecret) {
+      // Le jeton actuel n'a pas de jeton de rafraîchissement : on fait reconnecter
+      state.auth?.clear();
     }
     saveSettings();
     dlg.close();
-    if (changedId) setupStore();
+    if (changedId || changedSecret) setupStore();
     else render();
+    if (changedSecret && clientSecret && settings.mode === 'google') toast('Reconnecte-toi une fois à Google pour que la connexion devienne permanente.');
   };
   dlg.showModal();
 }
@@ -1613,7 +1630,7 @@ function wire() {
   $('#btn-prev').onclick = () => move(-1);
   $('#btn-next').onclick = () => move(1);
   $('#btn-sync').onclick = () => {
-    if (state.store?.kind === 'google' && !state.auth?.valid) return connectGoogle({ reconnect: true });
+    if (state.store?.kind === 'google' && !state.auth?.connected) return connectGoogle({ reconnect: true });
     state.cache.clear();
     refresh({ force: true });
   };
@@ -1845,7 +1862,7 @@ function wire() {
   // Synchro : au retour sur l'onglet et toutes les 5 minutes
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible' || !state.store) return;
-    if (state.store.kind === 'google' && !state.auth?.valid) {
+    if (state.store.kind === 'google' && !state.auth?.connected) {
       state.authExpired = true;
       renderBanner();
       renderSidebar(viewDays());
@@ -1854,11 +1871,11 @@ function wire() {
     if (Date.now() - state.lastFetch > 60_000) refresh({ force: true });
   });
   setInterval(() => {
-    if (document.visibilityState === 'visible' && state.store?.kind === 'google' && state.auth?.valid) refresh({ force: true });
+    if (document.visibilityState === 'visible' && state.store?.kind === 'google' && state.auth?.connected) refresh({ force: true });
   }, SYNC_EVERY_MS);
   // Ligne de l'heure courante et expiration du jeton
   setInterval(() => {
-    if (state.store?.kind === 'google' && !state.authExpired && !state.auth?.valid) {
+    if (state.store?.kind === 'google' && !state.authExpired && !state.auth?.connected) {
       state.authExpired = true;
       renderBanner();
       renderSidebar(viewDays());

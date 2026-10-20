@@ -2,12 +2,14 @@
 // les fichiers de l'appli (une mise à jour est visible au prochain
 // chargement), cache en secours. Les appels Google ne sont jamais interceptés.
 
-const CACHE = 'agenda-v3';
+const CACHE = 'agenda-v4';
 const SHELL = [
   './',
   'index.html',
+  'oauth.html',
   'css/styles.css',
   'js/app.js',
+  'js/oauth.js',
   'js/dates.js',
   'js/layout.js',
   'js/recur.js',

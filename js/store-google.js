@@ -1,6 +1,11 @@
-// Synchronisation avec Google Agenda : connexion OAuth dans le navigateur
-// (Google Identity Services, flux "token") et appels REST à l'API Calendar v3.
-// Aucun serveur : le jeton d'accès (valable 1 h) reste dans ce navigateur.
+// Synchronisation avec Google Agenda : connexion OAuth dans le navigateur et
+// appels REST à l'API Calendar v3. Aucun serveur, deux façons de se connecter :
+// - sans secret client : Google Identity Services, flux "token". Jeton d'accès
+//   d'une heure, à redemander par un clic ;
+// - avec le secret client (saisi dans les paramètres, gardé sur l'appareil) :
+//   flux "code d'autorisation" + PKCE, échange direct avec oauth2.googleapis.com
+//   (qui accepte le CORS). Le jeton de rafraîchissement renouvelle l'accès en
+//   silence, sans limite de durée.
 
 import { parseDate, toDateInput, toRFC3339, localTimeZone, shiftLike, startOfDay } from './dates.js';
 import { rruleLine } from './recur.js';
@@ -15,6 +20,13 @@ const SCOPES = [
 // Facultatif : sert aux images (l'appli ne voit que les fichiers qu'elle a créés)
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 const TOKEN_KEY = 'agenda.google.token';
+const PENDING_KEY = 'agenda.google.pending';
+const AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
+const TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const REVOKE_URL = 'https://oauth2.googleapis.com/revoke';
+
+// Page de retour du flux "code" : à déclarer comme URI de redirection du client
+export const redirectUri = () => new URL('oauth.html', location.href).href;
 
 export class AuthError extends Error {
   constructor(msg = 'Connexion Google expirée') {
@@ -43,23 +55,83 @@ export function loadGis() {
 }
 
 export class GoogleAuth {
-  constructor(clientId) {
+  constructor(clientId, secret = '') {
     this.clientId = clientId;
+    this.secret = secret;
     this.client = null;
     this.pending = null;
+    this.refreshing = null;
+    this.load();
+  }
+
+  load() {
     try {
       const saved = JSON.parse(localStorage.getItem(TOKEN_KEY) || 'null');
-      if (saved && saved.clientId === clientId) Object.assign(this, { token: saved.token, expiresAt: saved.expiresAt, drive: !!saved.drive });
+      if (saved && saved.clientId === this.clientId) {
+        Object.assign(this, { token: saved.token, expiresAt: saved.expiresAt, drive: !!saved.drive });
+        this.refreshToken = this.secret ? saved.refreshToken || null : null;
+      }
     } catch {
       /* rien */
     }
   }
 
+  save() {
+    try {
+      const data = { clientId: this.clientId, token: this.token, expiresAt: this.expiresAt, drive: this.drive, refreshToken: this.refreshToken || undefined };
+      localStorage.setItem(TOKEN_KEY, JSON.stringify(data));
+    } catch {
+      /* rien */
+    }
+  }
+
+  // Jeton d'accès utilisable tout de suite
   get valid() {
     return !!this.token && Date.now() < this.expiresAt - 60_000;
   }
 
+  // Connecté : jeton valide, ou renouvelable sans intervention
+  get connected() {
+    return this.valid || !!this.refreshToken;
+  }
+
+  // Jeton valide, renouvelé si besoin. false : il faut se reconnecter.
+  // Une erreur réseau remonte telle quelle (hors ligne).
+  async ensure() {
+    if (this.valid) return true;
+    if (!this.refreshToken) return false;
+    this.refreshing ??= this.renew().finally(() => (this.refreshing = null));
+    return this.refreshing;
+  }
+
+  async renew() {
+    const res = await fetch(TOKEN_URL, {
+      method: 'POST',
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: this.refreshToken, client_id: this.clientId, client_secret: this.secret }),
+    });
+    const j = await res.json().catch(() => ({}));
+    if (res.status === 400 || res.status === 401) {
+      // Jeton révoqué, expiré, ou secret changé
+      this.clear();
+      return false;
+    }
+    if (!res.ok) throw new Error(`Erreur Google (${res.status})${j.error_description ? ` : ${j.error_description}` : ''}`);
+    this.token = j.access_token;
+    this.expiresAt = Date.now() + Number(j.expires_in || 3600) * 1000;
+    if (j.refresh_token) this.refreshToken = j.refresh_token;
+    if (j.scope) this.drive = j.scope.split(' ').includes(DRIVE_SCOPE);
+    this.save();
+    return true;
+  }
+
+  // Jeton refusé par Google : on le jette, le jeton de rafraîchissement reste
+  expire() {
+    this.token = null;
+    this.expiresAt = 0;
+  }
+
   async init() {
+    if (this.secret) return;
     await loadGis();
     if (this.client) return;
     this.client = google.accounts.oauth2.initTokenClient({
@@ -76,11 +148,7 @@ export class GoogleAuth {
         this.token = resp.access_token;
         this.expiresAt = Date.now() + Number(resp.expires_in || 3600) * 1000;
         this.drive = google.accounts.oauth2.hasGrantedAllScopes(resp, DRIVE_SCOPE);
-        try {
-          localStorage.setItem(TOKEN_KEY, JSON.stringify({ clientId: this.clientId, token: this.token, expiresAt: this.expiresAt, drive: this.drive }));
-        } catch {
-          /* rien */
-        }
+        this.save();
         p.resolve();
       },
       error_callback: (err) => {
@@ -98,6 +166,7 @@ export class GoogleAuth {
 
   // À appeler directement depuis un clic : le navigateur bloque les popups sinon.
   signIn({ consent = false } = {}) {
+    if (this.secret) return this.codeSignIn();
     return new Promise((resolve, reject) => {
       if (!this.client) return reject(new Error('Connexion Google pas encore prête, réessaie dans un instant.'));
       this.pending = { resolve, reject };
@@ -105,10 +174,81 @@ export class GoogleAuth {
     });
   }
 
+  // Flux "code" : Google renvoie sur oauth.html, qui fait l'échange (finishCodeSignIn)
+  // et range les jetons ; cette fenêtre l'apprend par l'événement "storage".
+  // Popup bloquée : on part sur Google dans cette fenêtre, retour par oauth.html.
+  codeSignIn() {
+    const popup = window.open('', 'agenda-google', 'popup,width=500,height=650');
+    return new Promise((resolve, reject) => {
+      const onStorage = (e) => {
+        if (e.key !== TOKEN_KEY) return;
+        this.load();
+        if (!this.refreshToken) return;
+        window.removeEventListener('storage', onStorage);
+        resolve();
+      };
+      window.addEventListener('storage', onStorage);
+      codeAuthUrl(this.clientId)
+        .then((url) => {
+          if (popup) popup.location.href = url;
+          else location.assign(url);
+        })
+        .catch((e) => {
+          popup?.close();
+          window.removeEventListener('storage', onStorage);
+          reject(e);
+        });
+    });
+  }
+
+  // Sur oauth.html : échange du code contre les jetons
+  async finishCodeSignIn(params) {
+    let pending = null;
+    try {
+      pending = JSON.parse(localStorage.getItem(PENDING_KEY) || 'null');
+      localStorage.removeItem(PENDING_KEY);
+    } catch {
+      /* rien */
+    }
+    const err = params.get('error');
+    if (err) throw new Error(err === 'access_denied' ? 'Connexion annulée.' : `Google a refusé la connexion (${err}).`);
+    if (!pending || pending.state !== params.get('state') || pending.clientId !== this.clientId) {
+      throw new Error("Cette connexion ne correspond à aucune demande en cours. Relance-la depuis l'appli.");
+    }
+    if (!this.secret) throw new Error('Secret client absent des paramètres.');
+    const res = await fetch(TOKEN_URL, {
+      method: 'POST',
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code: params.get('code'),
+        code_verifier: pending.verifier,
+        redirect_uri: redirectUri(),
+        client_id: this.clientId,
+        client_secret: this.secret,
+      }),
+    });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const why = j.error === 'invalid_client' ? 'secret client incorrect ?' : j.error_description || j.error || res.status;
+      throw new Error(`Échec de la connexion Google (${why}).`);
+    }
+    const granted = (j.scope || '').split(' ');
+    if (!SCOPES.every((s) => granted.includes(s))) {
+      throw new Error("Il faut cocher l'accès à Google Agenda pour que la synchronisation fonctionne.");
+    }
+    if (!j.refresh_token) throw new Error("Google n'a pas fourni de jeton de rafraîchissement. Réessaie.");
+    this.token = j.access_token;
+    this.expiresAt = Date.now() + Number(j.expires_in || 3600) * 1000;
+    this.refreshToken = j.refresh_token;
+    this.drive = granted.includes(DRIVE_SCOPE);
+    this.save();
+  }
+
   clear() {
     this.token = null;
     this.expiresAt = 0;
     this.drive = false;
+    this.refreshToken = null;
     try {
       localStorage.removeItem(TOKEN_KEY);
     } catch {
@@ -117,9 +257,35 @@ export class GoogleAuth {
   }
 
   signOut() {
-    if (this.token && window.google?.accounts?.oauth2) google.accounts.oauth2.revoke(this.token, () => {});
+    // Révoquer le jeton de rafraîchissement retire tout l'accès accordé
+    const token = this.refreshToken || this.token;
+    if (token) fetch(REVOKE_URL, { method: 'POST', body: new URLSearchParams({ token }) }).catch(() => {});
     this.clear();
   }
+}
+
+const b64url = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+async function codeAuthUrl(clientId) {
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
+  const state = b64url(crypto.getRandomValues(new Uint8Array(16)));
+  const challenge = b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
+  localStorage.setItem(PENDING_KEY, JSON.stringify({ state, verifier, clientId }));
+  const url = new URL(AUTH_URL);
+  url.search = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: redirectUri(),
+    response_type: 'code',
+    scope: [...SCOPES, DRIVE_SCOPE].join(' '),
+    access_type: 'offline',
+    // Sans "consent", Google ne redonne pas de jeton de rafraîchissement
+    prompt: 'consent',
+    include_granted_scopes: 'true',
+    code_challenge: challenge,
+    code_challenge_method: 'S256',
+    state,
+  });
+  return url.href;
 }
 
 // Description Google : souvent du HTML léger. On l'affiche en texte brut.
@@ -177,8 +343,9 @@ export class GoogleStore {
 
   // `path` relatif à l'API Calendar, ou adresse complète (Drive).
   // `raw` + `type` : corps envoyé tel quel ; `blob` : réponse lue en binaire.
-  async api(path, { method = 'GET', query, body, raw, type, blob } = {}) {
-    if (!this.auth.valid) throw new AuthError();
+  async api(path, opts = {}) {
+    const { method = 'GET', query, body, raw, type, blob, retried } = opts;
+    if (!(await this.auth.ensure())) throw new AuthError();
     const url = new URL(path.startsWith('https:') ? path : API + path);
     for (const [k, v] of Object.entries(query || {})) if (v != null) url.searchParams.set(k, v);
     const contentType = raw ? type : body ? 'application/json' : null;
@@ -188,6 +355,9 @@ export class GoogleStore {
       body: raw ?? (body ? JSON.stringify(body) : undefined),
     });
     if (res.status === 401) {
+      // Jeton refusé avant l'heure : un essai de plus avec un jeton neuf
+      this.auth.expire();
+      if (!retried && this.auth.refreshToken) return this.api(path, { ...opts, retried: true });
       this.auth.clear();
       throw new AuthError();
     }
