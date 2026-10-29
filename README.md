@@ -29,7 +29,7 @@ Ici, les événements longs (journée entière, ou horaires de 24 h et plus) son
 
 Aucune dépendance, aucun build. Il faut juste Node.js.
 
-```powershell
+```bash
 npm start
 ```
 
